@@ -31,6 +31,18 @@ sync cannot fit in: nightly_sync only enqueues run_nightly_sync on the long
 queue with its own timeout. Run by hand with:
     bench --site <site> execute srkr_frappe_app_api.deployu_connector.tasks.run_nightly_sync
 
+Self-checks (Dec 2026 — every student lost their section on the DeployU side
+and nobody was told): each roster row now carries erp_group_name so DeployU
+resolves the section by exact name; sections it still cannot place come back
+as unresolved_sections and are raised in Error Log; the structure run reads
+DeployU's `health` (current academic years, duplicated semesters, students
+without a section) and raises it in Error Log; and when DeployU answers
+request_full_roster the same nightly run re-sends the whole roster.
+
+Same-day changes: an Education Manager can run the structure + roster sync
+without the bench — open /api/method/srkr_frappe_app_api.deployu_connector.tasks.sync_now
+(it only queues the job; a new instructor can sign in a few minutes later).
+
 Watermarks are stored via frappe defaults (frappe.db get/set_global), so each run
 sends only rows changed since the last successful run. Re-sends are safe — every
 DeployU endpoint is an idempotent upsert. To re-send the whole academic
@@ -242,7 +254,24 @@ def sync_structure(cfg=None, full=False):
     _sync_schedule(cfg, full, errors, sent)
 
     _log_run("structure", sent, {}, errors)
-    return {"sent": sent, "errors": len(errors)}
+    finalize = sent.get("finalize") if isinstance(sent.get("finalize"), dict) else {}
+    _report_health(finalize.get("health") or {})
+    return {"sent": sent, "errors": len(errors),
+            "request_full_roster": bool(finalize.get("request_full_roster"))}
+
+
+def _report_health(health):
+    """DeployU's own check of the structure we just sent. Anything in
+    `problems` means professors or students are looking at wrong data — put it
+    in Error Log where the college's ERP admin will see it."""
+    problems = health.get("problems") or []
+    if not problems:
+        return
+    lines = ["DeployU reports a problem with the synced academic structure:", ""]
+    lines += [f"  - {p}" for p in problems]
+    lines += ["", "full health report:", json.dumps(health, indent=2)]
+    frappe.log_error(title=f"DeployU structure check: {len(problems)} problem(s)",
+                     message="\n".join(lines))
 
 
 def sync_groups(cfg=None):
@@ -473,6 +502,10 @@ def sync_students(cfg=None, full=False):
             "current_year": (sem + 1) // 2,
             "current_sem_number": sem,
             "section": section,
+            # The exact Student Group: DeployU resolves the section through its
+            # group mapping. The letter above stays as a fallback for an older
+            # DeployU build.
+            "erp_group_name": r.erp_group_name,
         })
 
     # One bad chunk must not cost the rest of the roster: log it and keep going.
@@ -484,6 +517,7 @@ def sync_students(cfg=None, full=False):
     # go on the retry list instead of being lost behind the watermark.
     errors, chunk_failures, resp, sent = [], [], {}, 0
     rejected, accepted = set(), set()
+    unresolved_sections = set()
     for start in range(0, len(students), STUDENT_BATCH):
         chunk = students[start : start + STUDENT_BATCH]
         try:
@@ -495,6 +529,8 @@ def sync_students(cfg=None, full=False):
         sent += len(chunk)
         chunk_errors = (resp.get("errors") or []) if isinstance(resp, dict) else []
         errors += chunk_errors
+        if isinstance(resp, dict):
+            unresolved_sections.update(resp.get("unresolved_sections") or [])
         bad = _rejected_ids(chunk, chunk_errors)
         rejected |= bad
         accepted |= {s["erp_student_id"] for s in chunk} - bad
@@ -505,6 +541,15 @@ def sync_students(cfg=None, full=False):
     if not cfg["dry_run"]:
         _set_retry_ids(retry_pending)
     _report_rejections(errors, rejected, skipped, len(retry_pending))
+
+    if unresolved_sections:
+        names = sorted(unresolved_sections)
+        frappe.log_error(
+            title=f"DeployU roster: {len(names)} section(s) not found in DeployU",
+            message="Students in these Student Groups kept their previous section in DeployU "
+                    "because DeployU has no matching section. Check the group name ends in "
+                    "SEM-NN-<letter>, then run the structure sync.\n\n" + "\n".join(f"  {n}" for n in names[:200]),
+        )
 
     failed_chunks = len(chunk_failures)
     if failed_chunks:
@@ -532,7 +577,7 @@ def sync_students(cfg=None, full=False):
                                 "retry_pending": len(retry_pending)}, errors)
     return {"sent": sent, "failed_chunks": failed_chunks, "errors": len(errors),
             "rejected": len(rejected), "skipped": skipped, "retry_pending": len(retry_pending),
-            "reconcile": reconcile}
+            "unresolved_sections": len(unresolved_sections), "reconcile": reconcile}
 
 
 def enqueue_roster_delta(doc=None, method=None):
@@ -737,8 +782,15 @@ def run_nightly_sync(full_roster=None):
         if full_roster is None:
             full_roster = frappe.utils.getdate().weekday() == FULL_ROSTER_WEEKDAY
         summary = {}
+
+        def _students(c):
+            # DeployU asked for everyone (most students there have no section):
+            # repair tonight instead of waiting for the weekly full run.
+            asked = bool((summary.get("structure") or {}).get("request_full_roster"))
+            return sync_students(c, full=full_roster or asked)
+
         for name, fn in (("structure", sync_structure),
-                         ("students", lambda c: sync_students(c, full=full_roster)),
+                         ("students", _students),
                          ("results", sync_results),
                          ("attendance", sync_attendance)):
             try:
@@ -753,3 +805,25 @@ def run_nightly_sync(full_roster=None):
         return summary
     finally:
         frappe.db.sql("SELECT RELEASE_LOCK(%s)", SYNC_LOCK)
+
+
+@frappe.whitelist()
+def sync_now():
+    """Queue the structure + roster sync now (same-day instructor or timetable
+    change). Education Manager / System Manager only. Returns at once; the job
+    runs on the long queue and skips itself if a sync is already running."""
+    frappe.only_for(("System Manager", "Education Manager"))
+    cfg = _cfg()
+    if not cfg["enabled"]:
+        frappe.throw("DeployU sync is switched off on this site (deployu_sync_enabled).")
+    frappe.enqueue(
+        "srkr_frappe_app_api.deployu_connector.tasks.run_nightly_sync",
+        queue="long",
+        timeout=JOB_TIMEOUT,
+        job_id="deployu-sync-now",
+        deduplicate=True,
+        full_roster=False,
+    )
+    return {"queued": True,
+            "note": "Structure, instructors and roster changes are being sent to DeployU. Allow a few minutes."}
+
