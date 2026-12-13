@@ -432,6 +432,34 @@ def _sync_schedule(cfg, full, errors, sent):
 # 1. roster (students + section + current semester -> drives promotion/gating)
 # --------------------------------------------------------------------------
 
+# Above this many changed students a delta run uses the unrestricted roster
+# query: the IN lists would be long and the full query costs the same.
+CANDIDATE_MAX = 2000
+
+
+def _changed_student_ids(wm, retry_ids):
+    """Students a delta run has to look at: the Student, one of their Program
+    Enrollments or one of their Batch groups was saved after the watermark, or
+    DeployU rejected them last time. This is a superset of what the roster
+    query selects (it compares the watermark with the same three `modified`
+    columns, but only for the student's current group), so limiting that query
+    to these students cannot drop a row."""
+    rows = frappe.db.sql(
+        """
+        SELECT name FROM `tabStudent` WHERE modified > %(wm)s
+        UNION
+        SELECT student FROM `tabProgram Enrollment` WHERE modified > %(wm)s
+        UNION
+        SELECT sgs.student
+        FROM `tabStudent Group` sg
+        JOIN `tabStudent Group Student` sgs ON sgs.parent = sg.name
+        WHERE sg.group_based_on = 'Batch' AND sg.modified > %(wm)s
+        """,
+        {"wm": wm},
+    )
+    return sorted({r[0] for r in rows if r[0]} | set(retry_ids))
+
+
 def sync_students(cfg=None, full=False):
     """Push the roster. Delta by default: students whose Student, Program
     Enrollment or current Student Group changed since the last clean run.
@@ -443,6 +471,22 @@ def sync_students(cfg=None, full=False):
     # Students rejected on earlier runs come along regardless of the watermark.
     retry_ids = [] if full else _get_retry_ids()
     retry_clause = f" OR s.name IN ({', '.join(['%s'] * len(retry_ids))})" if retry_ids else ""
+    # A delta run first finds the few students that can have changed (three
+    # index lookups on `modified`) and limits the roster query to them. Without
+    # this the query ranked every student's groups and joined the whole roster
+    # on every save and every hour: about 3.3 s and 145,000 rows read each time.
+    only_students, only_group_students, candidates = "", "", []
+    if not full:
+        candidates = _changed_student_ids(wm, retry_ids)
+        if not candidates:
+            _log_run("students", 0, {"note": "no changes since watermark"}, [])
+            return {"sent": 0}
+        if len(candidates) <= CANDIDATE_MAX:
+            ph = ", ".join(["%s"] * len(candidates))
+            only_students = f" AND s.name IN ({ph})"
+            only_group_students = f" AND sgs.student IN ({ph})"
+        else:
+            candidates = []  # a big change (new term, bulk import): the full query is the right one
     rows = frappe.db.sql(
         f"""
         SELECT s.name AS erp_id, s.student_name, s.custom_student_id AS roll_number,
@@ -465,14 +509,14 @@ def sync_students(cfg=None, full=False):
                                 sg2.modified DESC) rn
             FROM `tabStudent Group` sg2
             JOIN `tabStudent Group Student` sgs ON sgs.parent = sg2.name
-            WHERE sg2.group_based_on = 'Batch'
+            WHERE sg2.group_based_on = 'Batch'{only_group_students}
         ) sg ON sg.student = s.name AND sg.rn = 1
         WHERE s.enabled = 1 AND s.custom_student_id IS NOT NULL
-          AND pe.current_semester LIKE 'SEM-%%'{pf}
+          AND pe.current_semester LIKE 'SEM-%%'{pf}{only_students}
           AND (GREATEST(s.modified, pe.modified, COALESCE(sg.modified, s.modified)) > %s{retry_clause})
         ORDER BY changed_at
         """,
-        pv + [wm] + retry_ids,
+        candidates + pv + candidates + [wm] + retry_ids,
         as_dict=True,
     )
     if not rows:
