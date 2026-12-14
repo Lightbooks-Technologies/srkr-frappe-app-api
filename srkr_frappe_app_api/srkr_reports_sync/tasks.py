@@ -6,8 +6,10 @@
 #   - incremental_refresh: cron tick, self-throttled to about hourly. It
 #     recalculates only the summary rows whose attendance changed since the
 #     last run (see _changed_scope); a full-term rebuild is the fallback.
-#   - nightly_full_rebuild: cron 2 AM (also reconciles hard deletes via
-#     tabDeleted Document — incremental-on-modified cannot see deletes)
+#   - nightly_full_rebuild: cron 2 AM. Queues run_nightly_full_rebuild on the
+#     long queue: rebuilds the running and recent terms (all terms on Saturday)
+#     and removes rows whose source is gone — incremental-on-modified cannot
+#     see deletes or renames.
 #
 # The denominator rules (docstatus=1, schedule_date <= today, sibling groups,
 # per-term first-year floor from srkr_reports.cfg_term_settings) live in the
@@ -40,6 +42,13 @@ GROUPS_TEXT_LIMIT = 500     # rpt_student_course_term.student_groups is cut at t
 TMP_PAIRS = "_tmp_rpt_pairs"
 TMP_SLICES = "_tmp_rpt_slices"
 TMP_DAYS = "_tmp_rpt_days"
+
+# Nightly rebuild (long queue; see nightly_full_rebuild).
+NIGHTLY_TIMEOUT = 2 * 60 * 60
+NIGHTLY_LOCK = "srkr_reports_nightly_rebuild"
+NIGHTLY_DONE_KEY = "srkr_reports_nightly_last_complete"
+NIGHTLY_RECENT_DAYS = 30    # a term stays in the nightly run this long after it ends
+ALL_TERMS_WEEKDAY = 5       # Mon=0 .. Sun=6: Saturday, the night finished terms are rebuilt too
 
 
 def _as_time(value) -> datetime.time:
@@ -433,63 +442,127 @@ def incremental_refresh():
 
 
 def nightly_full_rebuild():
-    """~2 AM: rebuild every term with data + reconcile hard deletes.
-
-    Hard deletes (46K schedules + 10K attendance rows deleted last year for
-    holiday/cancellation cleanup) are invisible to modified-based increments.
-    A full REPLACE-rebuild regenerates surviving aggregates, then we purge
-    aggregate rows whose underlying (group, course, date) no longer has any
-    submitted attendance — covering slices emptied by deletion.
-    """
-    terms = [r[0] for r in frappe.db.sql(ACTIVE_TERMS_SQL, as_list=True)]
-    _non_locking_reads()
-    try:
-        _nightly_full_rebuild(terms)
-    finally:
-        _default_isolation()
-    frappe.logger("srkr_reports_sync").info(
-        f"nightly rebuild complete: terms={json.dumps(terms)}"
+    """Cron entry point (2 AM). Cron events run on the default queue, which
+    stops a job after 300 s. The rebuild needs far longer, so until Dec 2026 it
+    was cut off every night before the clean-up step and stale rows were never
+    removed. This only hands the work to the long queue with its own timeout."""
+    frappe.enqueue(
+        "srkr_frappe_app_api.srkr_reports_sync.tasks.run_nightly_full_rebuild",
+        queue="long",
+        timeout=NIGHTLY_TIMEOUT,
+        job_id=f"srkr-reports-nightly|{frappe.utils.today()}",
+        deduplicate=True,
     )
 
 
-def _nightly_full_rebuild(terms: list[str]):
+def _nightly_terms(all_terms: bool) -> list[str]:
+    """Terms the nightly run rebuilds. Every night: terms that are running,
+    still to come, or ended in the last NIGHTLY_RECENT_DAYS days. On Saturday
+    (and on request): every term that has attendance. A finished term does not
+    change, and rebuilding it stamps every row as refreshed, which makes the
+    DeployU attendance sync re-send all of them."""
+    active = [r[0] for r in frappe.db.sql(ACTIVE_TERMS_SQL, as_list=True)]
+    if all_terms:
+        return active
+    recent = {
+        r[0]
+        for r in frappe.db.sql(
+            """
+            SELECT name FROM `tabAcademic Term`
+            WHERE term_end_date IS NULL
+               OR term_end_date >= CURDATE() - INTERVAL %(days)s DAY
+            """,
+            {"days": NIGHTLY_RECENT_DAYS},
+            as_list=True,
+        )
+    }
+    return [t for t in active if t in recent]
+
+
+def run_nightly_full_rebuild(all_terms=None):
+    """Long-queue job: rebuild the summaries, then remove rows whose source
+    is gone (deleted or cancelled attendance, deleted schedules, renamed
+    courses or students). Run by hand with:
+        bench --site <site> execute srkr_frappe_app_api.srkr_reports_sync.tasks.run_nightly_full_rebuild
+    add --kwargs '{"all_terms": true}' to include finished terms."""
+    if not frappe.db.sql("SELECT GET_LOCK(%s, 0)", NIGHTLY_LOCK)[0][0]:
+        frappe.logger("srkr_reports_sync").info("nightly rebuild skipped: a previous run is still active")
+        return
+    try:
+        if all_terms is None:
+            all_terms = frappe.utils.getdate().weekday() == ALL_TERMS_WEEKDAY
+        terms = _nightly_terms(bool(all_terms))
+        _non_locking_reads()
+        try:
+            removed = _nightly_full_rebuild(terms)
+        finally:
+            _default_isolation()
+        frappe.db.set_global(NIGHTLY_DONE_KEY, frappe.utils.now())
+        frappe.db.commit()
+        frappe.logger("srkr_reports_sync").info(
+            f"nightly rebuild complete: terms={json.dumps(terms)} removed={json.dumps(removed)}"
+        )
+        return {"terms": terms, "removed": removed}
+    except Exception:
+        # A job that dies on the long queue leaves no trace in Desk otherwise.
+        frappe.db.rollback()
+        frappe.log_error(title="srkr_reports nightly rebuild failed",
+                         message=frappe.get_traceback())
+        raise
+    finally:
+        frappe.db.sql("SELECT RELEASE_LOCK(%s)", NIGHTLY_LOCK)
+
+
+def _purge_stale(table: str, term: str, run_started) -> int:
+    """Remove the rows of `term` that this run did not rewrite.
+
+    The rebuild has just rewritten every row that still has a source, and each
+    rewrite stamps last_refreshed with the time its statement started. A row
+    of the term with an older stamp therefore has no source any more. (This
+    replaces an anti-join against every submitted attendance row, which ran
+    for more than half an hour without finishing.)
+
+    Nothing is removed when the run rewrote no row of the term: that means the
+    rebuild did not work, not that the whole term disappeared."""
+    args = {"term": term, "started": run_started}
+    fresh = frappe.db.sql(
+        f"""SELECT COUNT(*) FROM {REPORTS_SCHEMA}.{table}
+            WHERE academic_term = %(term)s AND last_refreshed >= %(started)s""",
+        args,
+    )[0][0]
+    if not fresh:
+        return 0
+    stale = frappe.db.sql(
+        f"""SELECT COUNT(*) FROM {REPORTS_SCHEMA}.{table}
+            WHERE academic_term = %(term)s AND last_refreshed < %(started)s""",
+        args,
+    )[0][0]
+    if stale:
+        frappe.db.sql(
+            f"""DELETE FROM {REPORTS_SCHEMA}.{table}
+                WHERE academic_term = %(term)s AND last_refreshed < %(started)s""",
+            args,
+        )
+        frappe.db.commit()
+    return int(stale)
+
+
+def _nightly_full_rebuild(terms: list[str]) -> dict:
+    removed = {}
     for term in terms:
+        # The database clock, the same one NOW() stamps last_refreshed with.
+        run_started = frappe.db.sql("SELECT NOW()")[0][0]
         _rebuild_term_student_course(term)
         frappe.db.commit()
         _rebuild_term_group_course_day(term)
         frappe.db.commit()
         _rebuild_term_dept_day(term)
         frappe.db.commit()
+        for table in ("rpt_student_course_term", "rpt_group_course_day", "rpt_dept_term_day"):
+            n = _purge_stale(table, term, run_started)
+            if n:
+                removed[f"{table}|{term}"] = n
 
-    # Purge day-grain rows that no longer exist in the source.
-    frappe.db.sql(
-        f"""
-        DELETE r FROM {REPORTS_SCHEMA}.rpt_group_course_day r
-        LEFT JOIN (
-            SELECT DISTINCT sa.student_group, cs.course, sa.date
-            FROM `tabStudent Attendance` sa
-            JOIN `tabCourse Schedule` cs ON cs.name = sa.course_schedule
-            WHERE sa.docstatus = 1
-        ) live ON live.student_group = r.student_group
-              AND live.course = r.course AND live.date = r.schedule_date
-        WHERE live.student_group IS NULL
-        """
-    )
-    # Purge student×course aggregates for students with no remaining rows.
-    frappe.db.sql(
-        f"""
-        DELETE r FROM {REPORTS_SCHEMA}.rpt_student_course_term r
-        LEFT JOIN (
-            SELECT DISTINCT sa.student, cs.course, sg.academic_term
-            FROM `tabStudent Attendance` sa
-            JOIN `tabCourse Schedule` cs ON cs.name = sa.course_schedule
-            JOIN `tabStudent Group` sg ON sg.name = cs.student_group
-            WHERE sa.docstatus = 1
-        ) live ON live.student = r.student AND live.course = r.course
-              AND live.academic_term = r.academic_term
-        WHERE live.student IS NULL
-        """
-    )
     # Expensive data-quality metrics for the admin panel (full-table scans
     # belong here, not in a page load).
     frappe.db.sql(
@@ -506,3 +579,4 @@ def _nightly_full_rebuild(terms: list[str]):
 
     frappe.db.set_global(LAST_RUN_KEY, frappe.utils.now())
     frappe.db.commit()
+    return removed
