@@ -252,7 +252,12 @@ def sync_structure(cfg=None, full=False):
     _sync_dimensions(cfg, errors, sent)
     _sync_groups(cfg, full, errors, sent)
     _sync_schedule(cfg, full, errors, sent)
-    _sync_department_heads(cfg, errors, sent)
+    try:
+        _sync_department_heads(cfg, errors, sent)
+    except Exception as e:
+        # Never let this step stop the structure sync or the roster after it.
+        errors.append(f"department_heads: {e}")
+        frappe.log_error(title="DeployU department heads sync failed", message=frappe.get_traceback())
 
     _log_run("structure", sent, {}, errors)
     finalize = sent.get("finalize") if isinstance(sent.get("finalize"), dict) else {}
