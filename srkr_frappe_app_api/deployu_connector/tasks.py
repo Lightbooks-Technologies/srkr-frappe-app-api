@@ -252,6 +252,7 @@ def sync_structure(cfg=None, full=False):
     _sync_dimensions(cfg, errors, sent)
     _sync_groups(cfg, full, errors, sent)
     _sync_schedule(cfg, full, errors, sent)
+    _sync_department_heads(cfg, errors, sent)
 
     _log_run("structure", sent, {}, errors)
     finalize = sent.get("finalize") if isinstance(sent.get("finalize"), dict) else {}
@@ -287,6 +288,96 @@ def sync_groups(cfg=None):
     _sync_groups(cfg, False, errors, sent)
     _log_run("groups", sent, {}, errors)
     return {"sent": sent, "errors": len(errors)}
+
+
+# Who heads which department. The same rule as the academics portal
+# (srkr-academics-portal lib/auth.ts + lib/dept-rollup.ts): a user whose role
+# profile is one of HEAD_ROLE_PROFILES heads the department on their Employee
+# record, and a parent department's head also oversees the specialisations its
+# faculty run. Keep DEPT_ROLLUP in step with the portal's map.
+HEAD_ROLE_PROFILES = ("SRKR HOD Profile", "SRKR Program Coordinator Profile")
+DEPT_ROLLUP = {
+    "Information Technology": [
+        "Artificial Intelligence and Data Science",
+        "Computer Science and Business System",
+    ],
+    "Computer Science and Engineering": [
+        "Artificial Intelligence and Machine Learning",
+        "CSE(Internet of Things and Cyber Security)",
+    ],
+    "Computer Science and Design": ["Computer Science and Information Technology"],
+    "Computer Science and Information Technology": ["Computer Science and Design"],
+}
+# The department-tree root; its one programme holds cross-branch open electives.
+PSEUDO_DEPARTMENTS = {"All Departments"}
+
+
+def _department_head_rows(heads, programs):
+    """heads: [{email, full_name, department}], programs: [{name, department}]
+    -> one row per head with the programme names of every department they see.
+    A head with no real department, or whose departments have no programme, is
+    left out: DeployU would show them an empty department."""
+    by_dept = {}
+    for p in programs:
+        by_dept.setdefault(p["department"], []).append(p["name"])
+    rows = []
+    for h in heads:
+        dept = (h.get("department") or "").strip()
+        if not h.get("email") or not dept or dept in PSEUDO_DEPARTMENTS:
+            continue
+        names = sorted({n for d in [dept] + DEPT_ROLLUP.get(dept, []) for n in by_dept.get(d, [])})
+        if names:
+            rows.append({"email": h["email"].strip().lower(), "full_name": h.get("full_name") or h["email"],
+                         "department": dept, "programs": names})
+    return rows
+
+
+def _sync_department_heads(cfg, errors, sent):
+    """Tell DeployU who the heads of department are, so an HoD who signs in to
+    DeployU with ERP credentials sees their own department there. Tiny; sent in
+    full every run. DeployU never demotes anyone: heads it has that we no longer
+    send come back as `stale_heads` and go to Error Log for a person to act on."""
+    ph = ", ".join(["%s"] * len(HEAD_ROLE_PROFILES))
+    heads = frappe.db.sql(
+        f"""SELECT u.name AS email, u.full_name, e.department
+            FROM `tabUser` u JOIN `tabEmployee` e ON e.user_id = u.name
+            WHERE u.enabled = 1 AND u.role_profile_name IN ({ph})""",
+        list(HEAD_ROLE_PROFILES),
+        as_dict=True,
+    )
+    pf, pv = _program_filter(cfg, "program_name")
+    programs = frappe.db.sql(
+        f"""SELECT program_name AS name, department
+            FROM `tabProgram` WHERE COALESCE(program_abbreviation,'') != ''{pf}""",
+        pv,
+        as_dict=True,
+    )
+    rows = _department_head_rows(heads, programs)
+    sent["department_heads"] = len(rows)
+    if not rows or cfg["dry_run"]:
+        return
+    try:
+        resp = _post(cfg, "/api/admin/college/sync-structure",
+                     {"college_slug": cfg["slug"], "kind": "department_heads", "rows": rows, "complete": True})
+    except Exception as e:
+        # A DeployU release that does not know this kind yet answers 400. That
+        # must not stop the rest of the nightly sync; note it and carry on.
+        errors.append(f"department_heads: {e}")
+        return
+    if not isinstance(resp, dict):
+        return
+    errors += resp.get("errors", [])
+    stale, unknown = resp.get("stale_heads") or [], resp.get("unknown_programs") or []
+    if stale or unknown:
+        lines = []
+        if stale:
+            lines += ["DeployU still treats these users as heads of department, but the ERP no longer does.",
+                      "Change their role in DeployU (College Admin > Staff) if that is right:", ""]
+            lines += [f"  - {e}" for e in stale]
+        if unknown:
+            lines += ["", "Programmes DeployU does not know (heads were scoped without them):", ""]
+            lines += [f"  - {p}" for p in unknown]
+        frappe.log_error(title="DeployU department heads need a look", message="\n".join(lines))
 
 
 def _sync_dimensions(cfg, errors, sent):
